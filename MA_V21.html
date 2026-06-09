@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 會議錄音助理 v2.1</title>
+    
+    <!-- 引入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        gray: {
+                            900: '#111827',
+                            800: '#1f2937',
+                            700: '#374151',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    
+    <!-- 引入 React, ReactDOM 與 Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- 引入 FFmpeg.wasm -->
+    <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script>
+    
+    <!-- 引入 Google Generative AI SDK (使用 ESM 方式引入較穩定) -->
+    <script type="importmap">
+    {
+        "imports": {
+            "@google/genai": "https://esm.run/@google/genai@1.19.0"
+        }
+    }
+    </script>
+
+    <style>
+        body {
+            background-color: #111827;
+            color: white;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+        .animate-spin {
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .prose h1 { font-size: 1.875rem; font-weight: 700; margin-top: 1.5rem; margin-bottom: 1rem; color: #818cf8; }
+        .prose h2 { font-size: 1.5rem; font-weight: 700; margin-top: 1.25rem; margin-bottom: 0.75rem; color: #818cf8; }
+        .prose h3 { font-size: 1.25rem; font-weight: 700; margin-top: 1rem; margin-bottom: 0.5rem; color: #818cf8; }
+        .prose p { margin-bottom: 1rem; }
+        .prose ul { list-style-type: disc; padding-left: 1.5rem; margin-bottom: 1rem; }
+        .prose li { margin-bottom: 0.5rem; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import { GoogleGenAI, Type } from "@google/genai";
+
+        // --- 全域變數與輔助函數 ---
+        const API_KEY_STORAGE_KEY = 'GEMINI_API_KEY';
+
+        const getStoredApiKey = () => localStorage.getItem(API_KEY_STORAGE_KEY) || '';
+        const setStoredApiKey = (key) => localStorage.setItem(API_KEY_STORAGE_KEY, key);
+
+        const formatTime = (seconds) => {
+            const minutes = Math.floor(seconds / 60).toString().padStart(2, '0');
+            const secs = (seconds % 60).toString().padStart(2, '0');
+            return `${minutes}:${secs}`;
+        };
+
+        // --- Gemini Service ---
+        const fileToGenerativePart = async (file) => {
+            const base64EncodedData = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    if (typeof reader.result === 'string') {
+                        resolve(reader.result.split(',')[1]);
+                    } else {
+                        reject(new Error("無法將檔案讀取為 base64 字串。"));
+                    }
+                };
+                reader.onerror = (error) => reject(error);
+                reader.readAsDataURL(file);
+            });
+
+            return {
+                inlineData: {
+                    mimeType: file.type || 'audio/webm',
+                    data: base64EncodedData,
+                },
+            };
+        };
+
+        const generateSummaryFromAudio = async (audioSource, options) => {
+            const apiKey = getStoredApiKey();
+            if (!apiKey) {
+                throw new Error("請先設定 API Key。");
+            }
+
+            const genAI = new GoogleGenAI(apiKey);
+            
+            if (!options.generateSummary && !options.generateTranscript) {
+                return { summary: "未選擇處理選項。", transcript: [] };
+            }
+
+            const modelName = "gemini-2.0-flash"; // 使用最新穩定的多模態模型
+            const audioPart = await fileToGenerativePart(audioSource);
+
+            const promptTasks = [];
+            if (options.generateTranscript) {
+                promptTasks.push(`1. **逐字稿**：將音訊內容轉換為逐字稿。請盡可能準確，並為每個段落或重要的發言點加上時間戳記（格式為 HH:MM:SS）。如果無法辨識出確切時間，請估算。`);
+            }
+            if (options.generateSummary) {
+                promptTasks.push(`2. **會議摘要**：根據音訊內容，生成一份詳細的會議摘要。摘要應以 Markdown 格式呈現，並包括：
+                * 一個簡潔明瞭的 **標題**。
+                * 以點列方式列出會議中討論的 **主要議題**。
+                * 總結會議達成的 **結論與行動項目**（如果有的話）。`);
+            }
+
+            const prompt = `請根據提供的音訊執行以下任務：\n\n${promptTasks.join('\n\n')}\n\n請嚴格按照指定的 JSON 格式回傳結果。如果某個項目未被請求，請回傳空值。`;
+
+            const schemaProperties = {};
+            const requiredProperties = [];
+
+            if (options.generateTranscript) {
+                schemaProperties.transcript = {
+                    type: Type.ARRAY,
+                    items: {
+                        type: Type.OBJECT,
+                        properties: {
+                            timestamp: { type: Type.STRING },
+                            text: { type: Type.STRING }
+                        },
+                        required: ["timestamp", "text"]
+                    }
+                };
+                requiredProperties.push("transcript");
+            }
+            if (options.generateSummary) {
+                schemaProperties.summary = { type: Type.STRING };
+                requiredProperties.push("summary");
+            }
+
+            const model = genAI.getGenerativeModel({
+                model: modelName,
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: Type.OBJECT,
+                        properties: schemaProperties,
+                        required: requiredProperties,
+                    },
+                }
+            });
+
+            try {
+                const result = await model.generateContent([prompt, audioPart]);
+                const response = await result.response;
+                const text = response.text();
+                const parsed = JSON.parse(text);
+
+                return {
+                    transcript: parsed.transcript || [],
+                    summary: parsed.summary || ""
+                };
+            } catch (error) {
+                console.error("Gemini API Error:", error);
+                throw error;
+            }
+        };
+
+        // --- Hooks ---
+        const useRecorder = () => {
+            const [status, setStatus] = React.useState('idle');
+            const [recordedChunks, setRecordedChunks] = React.useState([]);
+            const [error, setError] = React.useState(null);
+            const [volume, setVolume] = React.useState(0);
+
+            const mediaRecorderRef = React.useRef(null);
+            const streamRef = React.useRef(null);
+            const segmentTimerRef = React.useRef(null);
+            const mimeTypeRef = React.useRef('');
+            const segmentDurationRef = React.useRef(0);
+
+            const audioContextRef = React.useRef(null);
+            const analyserRef = React.useRef(null);
+            const sourceNodeRef = React.useRef(null);
+            const animationFrameIdRef = React.useRef(null);
+
+            const cleanupAudioContext = React.useCallback(() => {
+                if (animationFrameIdRef.current) {
+                    cancelAnimationFrame(animationFrameIdRef.current);
+                    animationFrameIdRef.current = null;
+                }
+                sourceNodeRef.current?.disconnect();
+                sourceNodeRef.current = null;
+                analyserRef.current = null;
+                if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+                    audioContextRef.current.close().catch(e => console.error("Error closing AudioContext", e));
+                }
+                audioContextRef.current = null;
+                setVolume(0);
+            }, []);
+
+            const startNewSegment = React.useCallback((stream, mimeType) => {
+                const recorderChunks = [];
+                const mediaRecorder = new MediaRecorder(stream, { mimeType });
+                mediaRecorderRef.current = mediaRecorder;
+
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data.size > 0) {
+                        recorderChunks.push(event.data);
+                    }
+                };
+
+                mediaRecorder.onstop = () => {
+                    const blob = new Blob(recorderChunks, { type: mimeType });
+                    if (blob.size > 0) {
+                        const fileExtension = mimeType.split('/')[1].split(';')[0];
+                        const now = new Date();
+                        const baseName = `${now.getFullYear()}${(now.getMonth() + 1).toString().padStart(2, '0')}${now.getDate().toString().padStart(2, '0')}${now.getHours().toString().padStart(2, '0')}${now.getMinutes().toString().padStart(2, '0')}`;
+                        
+                        setRecordedChunks(prev => {
+                            let finalName = `${baseName}.${fileExtension}`;
+                            let counter = 1;
+                            while (prev.some(chunk => chunk.name === finalName)) {
+                                counter++;
+                                finalName = `${baseName}_${counter}.${fileExtension}`;
+                            }
+                            return [...prev, { name: finalName, blob }];
+                        });
+                    }
+                };
+                
+                mediaRecorder.start();
+            }, []);
+
+            const createNewSegment = React.useCallback(() => {
+                if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+                    mediaRecorderRef.current.stop();
+                }
+                if (streamRef.current) {
+                    startNewSegment(streamRef.current, mimeTypeRef.current);
+                }
+            }, [startNewSegment]);
+
+            const startRecording = React.useCallback(async (mimeType, segmentDurationMinutes) => {
+                setError(null);
+                mimeTypeRef.current = mimeType;
+                segmentDurationRef.current = segmentDurationMinutes;
+
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    streamRef.current = stream;
+
+                    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                    const audioContext = new AudioContextClass();
+                    if (audioContext.state === 'suspended') {
+                        await audioContext.resume();
+                    }
+                    
+                    const analyser = audioContext.createAnalyser();
+                    analyser.fftSize = 256;
+                    const source = audioContext.createMediaStreamSource(stream);
+                    source.connect(analyser);
+                    
+                    audioContextRef.current = audioContext;
+                    analyserRef.current = analyser;
+                    sourceNodeRef.current = source;
+                    
+                    const bufferLength = analyser.frequencyBinCount;
+                    const dataArray = new Uint8Array(bufferLength);
+
+                    const draw = () => {
+                        if (!analyserRef.current) return;
+                        analyserRef.current.getByteTimeDomainData(dataArray);
+                        let sumSquares = 0.0;
+                        for (const amplitude of dataArray) {
+                            const normalized = (amplitude / 128.0) - 1.0;
+                            sumSquares += normalized * normalized;
+                        }
+                        const rms = Math.sqrt(sumSquares / bufferLength);
+                        setVolume(rms);
+                        animationFrameIdRef.current = requestAnimationFrame(draw);
+                    };
+                    draw();
+                    
+                    startNewSegment(stream, mimeType);
+                    setStatus('recording');
+
+                    if (segmentDurationMinutes > 0) {
+                        segmentTimerRef.current = window.setInterval(createNewSegment, segmentDurationMinutes * 60 * 1000);
+                    }
+                } catch (err) {
+                    console.error("錄音錯誤:", err);
+                    setError("無法存取麥克風。請確保您已授權麥克風權限。");
+                }
+            }, [startNewSegment, createNewSegment]);
+
+            const stopRecording = React.useCallback(() => {
+                if (status !== 'recording') return;
+                cleanupAudioContext();
+                if (segmentTimerRef.current) {
+                    clearInterval(segmentTimerRef.current);
+                    segmentTimerRef.current = null;
+                }
+                if (mediaRecorderRef.current?.state === 'recording') {
+                    mediaRecorderRef.current.stop();
+                }
+                if (streamRef.current) {
+                    streamRef.current.getTracks().forEach(track => track.stop());
+                    streamRef.current = null;
+                }
+                setStatus('stopped');
+            }, [status, cleanupAudioContext]);
+
+            const splitSegment = React.useCallback(() => {
+                if (status !== 'recording') return;
+                createNewSegment();
+                if (segmentTimerRef.current) clearInterval(segmentTimerRef.current);
+                if (segmentDurationRef.current > 0) {
+                    segmentTimerRef.current = window.setInterval(createNewSegment, segmentDurationRef.current * 60 * 1000);
+                }
+            }, [status, createNewSegment]);
+
+            const deleteSegment = (index) => setRecordedChunks(prev => prev.filter((_, i) => i !== index));
+            const resetRecording = () => {
+                stopRecording();
+                setStatus('idle');
+                setRecordedChunks([]);
+                setError(null);
+            };
+
+            return { status, recordedChunks, error, volume, startRecording, stopRecording, resetRecording, deleteSegment, splitSegment };
+        };
+
+        // --- Components ---
+        const Spinner = ({ size = '8', color = 'border-white' }) => (
+            <div className={`w-${size} h-${size} rounded-full animate-spin border-4 ${color} border-t-transparent`}></div>
+        );
+
+        const VolumeVisualizer = ({ volume }) => {
+            const barCount = 9;
+            const amplifiedVolume = Math.min(1, volume * 2.5);
+            const getBarHeights = () => {
+                const heights = [];
+                const baseHeight = 4;
+                const maxHeight = 36; 
+                for (let i = 0; i < barCount; i++) {
+                    const distanceFromCenter = Math.abs(i - Math.floor(barCount / 2));
+                    const reactivity = 1 - (distanceFromCenter / (barCount / 2)) * 0.7;
+                    let height = baseHeight + (maxHeight - baseHeight) * amplifiedVolume * reactivity;
+                    if (amplifiedVolume > 0.05) {
+                        height += (Math.random() - 0.5) * 6 * amplifiedVolume;
+                    }
+                    heights.push(Math.max(baseHeight, height));
+                }
+                return heights;
+            };
+            const barHeights = getBarHeights();
+            return (
+                <div className="flex items-end justify-center space-x-1 h-10">
+                    {barHeights.map((height, index) => (
+                        <div key={index} className="w-1 bg-green-400 rounded-full transition-all duration-75 ease-out" style={{ height: `${height}px` }}></div>
+                    ))}
+                </div>
+            );
+        };
+
+        const CopyIcon = ({ textToCopy }) => {
+            const [copied, setCopied] = React.useState(false);
+            const handleCopy = () => {
+                navigator.clipboard.writeText(textToCopy);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+            };
+            return (
+                <button onClick={handleCopy} className="absolute top-4 right-4 text-gray-400 hover:text-white transition-colors p-2 rounded-full hover:bg-gray-700">
+                    {copied ? (
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 text-green-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                        </svg>
+                    ) : (
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                        </svg>
+                    )}
+                </button>
+            );
+        };
+
+        const SummaryDisplay = ({ result }) => {
+            const { summary, transcript } = result;
+            const hasSummary = summary && summary.trim() !== "" && summary.trim() !== "未選擇處理選項。";
+            const hasTranscript = transcript && transcript.length > 0;
+
+            const downloadFile = (filename, content, mimeType) => {
+                const element = document.createElement('a');
+                const file = new Blob([content], { type: mimeType });
+                element.href = URL.createObjectURL(file);
+                element.download = filename;
+                document.body.appendChild(element);
+                element.click();
+                document.body.removeChild(element);
+            };
+
+            const handleDownloadMD = () => {
+                let content = `# 會議報告\n\n`;
+                if (hasSummary) content += `## 會議摘要\n\n${summary}\n\n`;
+                if (hasTranscript) {
+                    content += `## 逐字稿\n\n`;
+                    content += transcript.map(entry => `**[${entry.timestamp}]** ${entry.text}`).join('\n\n');
+                }
+                downloadFile('會議報告.md', content, 'text/markdown;charset=utf-8');
+            };
+
+            return (
+                <div className="w-full max-w-4xl mx-auto space-y-8">
+                    {(hasSummary || hasTranscript) && (
+                        <div className="bg-gray-800 rounded-2xl shadow-lg p-6">
+                            <h2 className="text-2xl font-bold text-indigo-400 mb-4">下載報告</h2>
+                            <div className="flex flex-wrap gap-4">
+                                <button onClick={handleDownloadMD} className="flex items-center justify-center px-4 py-2 bg-gray-600 hover:bg-gray-500 rounded-md text-sm font-medium transition-colors">
+                                    下載 Markdown (.md)
+                                </button>
+                                <button onClick={() => window.print()} className="flex items-center justify-center px-4 py-2 bg-gray-600 hover:bg-gray-500 rounded-md text-sm font-medium transition-colors">
+                                    列印 / 另存 PDF
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    {hasSummary && (
+                        <div className="bg-gray-800 rounded-2xl shadow-lg p-6 relative">
+                            <CopyIcon textToCopy={summary} />
+                            <h2 className="text-2xl font-bold text-indigo-400 mb-4">會議摘要</h2>
+                            <div className="prose prose-invert max-w-none text-gray-300" dangerouslySetInnerHTML={{ __html: summary.replace(/\n/g, '<br />') }}>
+                            </div>
+                        </div>
+                    )}
+                    
+                    {hasTranscript && (
+                        <div className="bg-gray-800 rounded-2xl shadow-lg p-6 relative">
+                            <CopyIcon textToCopy={transcript.map(e => `[${e.timestamp}] ${e.text}`).join('\n')} />
+                            <h2 className="text-2xl font-bold text-indigo-400 mb-4">逐字稿</h2>
+                            <div className="max-h-96 overflow-y-auto bg-gray-900/50 rounded-lg p-4 text-gray-300 text-sm leading-relaxed space-y-3">
+                                {transcript.map((entry, index) => (
+                                    <div key={index} className="flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
+                                        <span className="font-mono text-xs text-indigo-400 w-20 flex-shrink-0 pt-1">[{entry.timestamp}]</span>
+                                        <p className="flex-grow">{entry.text}</p>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const RecordedSegment = ({ file, onProcess, onDelete, onDownload, isRecording }) => (
+            <div className="flex justify-between items-center bg-gray-700 p-3 rounded-lg">
+                <span className="text-sm text-gray-200 truncate pr-2">{file.name}</span>
+                <div className="flex items-center space-x-2 flex-shrink-0">
+                    <button onClick={onProcess} disabled={isRecording} className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 rounded-md text-xs font-medium transition-colors disabled:opacity-50">處理</button>
+                    <button onClick={() => onDownload(file)} disabled={isRecording} className="px-3 py-1 bg-green-600 hover:bg-green-700 rounded-md text-xs font-medium transition-colors disabled:opacity-50">下載</button>
+                    <button onClick={onDelete} disabled={isRecording} className="px-3 py-1 bg-red-600 hover:bg-red-700 rounded-md text-xs font-medium transition-colors disabled:opacity-50">刪除</button>
+                </div>
+            </div>
+        );
+
+        const Recorder = ({ onProcessRequest, onStatusChange }) => {
+            const { status, recordedChunks, error, volume, startRecording, stopRecording, resetRecording, deleteSegment, splitSegment } = useRecorder();
+            const [duration, setDuration] = React.useState(0);
+            const [audioFormat, setAudioFormat] = React.useState('audio/webm;codecs=opus');
+            const [autoSplit, setAutoSplit] = React.useState(true);
+            const [splitDuration, setSplitDuration] = React.useState(20);
+            const timerRef = React.useRef(null);
+            
+            const isRecording = status === 'recording';
+            
+            React.useEffect(() => {
+                onStatusChange && onStatusChange(isRecording);
+                if (isRecording) {
+                    timerRef.current = setInterval(() => setDuration(prev => prev + 1), 1000);
+                } else {
+                    clearInterval(timerRef.current);
+                }
+                return () => clearInterval(timerRef.current);
+            }, [isRecording, onStatusChange]);
+
+            const handleToggleRecording = () => {
+                if (isRecording) stopRecording();
+                else {
+                    setDuration(0);
+                    startRecording(audioFormat, autoSplit ? splitDuration : 0);
+                }
+            };
+
+            const handleDownload = (file) => {
+                const url = URL.createObjectURL(file.blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = file.name;
+                a.click();
+                URL.revokeObjectURL(url);
+            };
+
+            return (
+                <div className="w-full max-w-md mx-auto p-6 bg-gray-800 rounded-2xl shadow-lg flex flex-col items-center space-y-6">
+                    <div className="text-center">
+                        <h3 className="text-xl font-semibold text-white">錄製新音檔</h3>
+                        <p className="text-gray-400 mt-1">{isRecording ? '錄音進行中...' : '點擊下方按鈕開始錄音'}</p>
+                    </div>
+
+                    {error && <div className="bg-red-900 border border-red-700 text-red-200 px-4 py-3 rounded-lg w-full text-center text-sm">{error}</div>}
+                    
+                    <div className="relative flex items-center justify-center w-48 h-48">
+                        <div className={`absolute inset-0 rounded-full ${isRecording ? 'bg-red-500/20 animate-pulse' : 'bg-indigo-500/10'}`}></div>
+                        <button onClick={handleToggleRecording} className={`relative z-10 w-36 h-36 rounded-full flex items-center justify-center transition-all duration-300 ease-in-out shadow-lg focus:outline-none ${isRecording ? 'bg-red-600' : 'bg-indigo-600'}`}>
+                            <div className="text-center text-white">
+                                <span className="block text-4xl font-bold">{formatTime(duration)}</span>
+                                <span className="block text-sm uppercase tracking-wider">{isRecording ? '停止' : '開始'}</span>
+                            </div>
+                        </button>
+                        <div className="absolute -right-12">
+                            {isRecording && <VolumeVisualizer volume={volume} />}
+                        </div>
+                    </div>
+
+                    <div className="w-full space-y-4">
+                        <div className="flex items-center justify-between">
+                            <label className="text-sm font-medium text-gray-300">音檔格式:</label>
+                            <select value={audioFormat} onChange={(e) => setAudioFormat(e.target.value)} disabled={isRecording} className="bg-gray-700 text-white text-sm rounded-lg p-2">
+                                <option value="audio/webm;codecs=opus">WebM (Opus)</option>
+                                <option value="audio/mp4">MP4</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    {recordedChunks.length > 0 && (
+                        <div className="w-full space-y-4 pt-6 border-t border-gray-700">
+                            <h4 className="text-lg font-semibold text-white text-center">錄音片段</h4>
+                            <div className="max-h-60 overflow-y-auto space-y-2 bg-gray-900/50 rounded-lg p-3">
+                                {recordedChunks.map((file, idx) => (
+                                    <RecordedSegment key={idx} file={file} onProcess={() => onProcessRequest(file.blob)} onDelete={() => deleteSegment(idx)} onDownload={handleDownload} isRecording={isRecording} />
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const FileUploader = ({ onFileSelect, isProcessing }) => {
+            const [selectedFile, setSelectedFile] = React.useState(null);
+            const handleFileChange = (e) => {
+                if (e.target.files?.[0]) {
+                    setSelectedFile(e.target.files[0]);
+                    onFileSelect(e.target.files[0]);
+                }
+            };
+            return (
+                <div className="w-full max-w-md mx-auto p-6 bg-gray-800 rounded-2xl shadow-lg flex flex-col items-center space-y-4">
+                    <h3 className="text-xl font-semibold text-white">上傳音檔</h3>
+                    <label className="flex flex-col items-center justify-center w-full h-48 border-2 border-gray-600 border-dashed rounded-lg cursor-pointer hover:bg-gray-700 transition-colors">
+                        <div className="flex flex-col items-center justify-center pt-5 pb-6">
+                            <svg className="w-10 h-10 mb-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path></svg>
+                            <p className="mb-2 text-sm text-gray-400">點擊或拖曳檔案上傳</p>
+                        </div>
+                        <input type="file" className="hidden" onChange={handleFileChange} accept="audio/*" disabled={isProcessing}/>
+                    </label>
+                    {selectedFile && <p className="text-sm text-indigo-400">{selectedFile.name}</p>}
+                </div>
+            );
+        };
+
+        const ProcessingOptionsModal = ({ audioBlob, onClose, onConfirm }) => {
+            const [options, setOptions] = React.useState({ generateSummary: true, generateTranscript: true });
+            if (!audioBlob) return null;
+            return (
+                <div className="fixed inset-0 bg-black/75 flex items-center justify-center z-50 p-4">
+                    <div className="bg-gray-800 rounded-2xl shadow-2xl w-full max-w-md p-6">
+                        <h2 className="text-xl font-bold text-white mb-4">處理選項</h2>
+                        <div className="space-y-3">
+                            <label className="flex items-center p-3 bg-gray-700 rounded-lg cursor-pointer">
+                                <input type="checkbox" checked={options.generateTranscript} onChange={e => setOptions({...options, generateTranscript: e.target.checked})} className="w-5 h-5 text-indigo-500" />
+                                <span className="ml-3 text-white font-medium">產生逐字稿</span>
+                            </label>
+                            <label className="flex items-center p-3 bg-gray-700 rounded-lg cursor-pointer">
+                                <input type="checkbox" checked={options.generateSummary} onChange={e => setOptions({...options, generateSummary: e.target.checked})} className="w-5 h-5 text-indigo-500" />
+                                <span className="ml-3 text-white font-medium">產生摘要</span>
+                            </label>
+                        </div>
+                        <div className="mt-6 flex justify-end space-x-3">
+                            <button onClick={onClose} className="bg-gray-600 text-white py-2 px-6 rounded-lg">取消</button>
+                            <button onClick={() => onConfirm(audioBlob, options)} className="bg-indigo-600 text-white py-2 px-6 rounded-lg">確認</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const ProcessingModal = ({ audioBlob, options, onClose }) => {
+            const [isProcessing, setIsProcessing] = React.useState(false);
+            const [result, setResult] = React.useState(null);
+            const [error, setError] = React.useState(null);
+
+            React.useEffect(() => {
+                if (audioBlob && options) {
+                    setIsProcessing(true);
+                    setResult(null);
+                    setError(null);
+                    generateSummaryFromAudio(audioBlob, options)
+                        .then(setResult)
+                        .catch(err => setError(err.message))
+                        .finally(() => setIsProcessing(false));
+                }
+            }, [audioBlob, options]);
+
+            if (!audioBlob) return null;
+
+            return (
+                <div className="fixed inset-0 bg-black/75 flex items-center justify-center z-50 p-4">
+                    <div className="bg-gray-800 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col">
+                        <header className="flex items-center justify-between p-4 border-b border-gray-700">
+                            <h2 className="text-xl font-bold text-white">處理結果</h2>
+                            <button onClick={onClose} className="text-gray-400 hover:text-white">✕</button>
+                        </header>
+                        <div className="overflow-y-auto p-6">
+                            {isProcessing && (
+                                <div className="flex flex-col items-center justify-center py-16 space-y-4">
+                                    <Spinner size="12" color="border-indigo-400" />
+                                    <p className="text-indigo-300 animate-pulse">AI 處理中，請稍候...</p>
+                                </div>
+                            )}
+                            {error && <div className="bg-red-900/50 text-red-300 p-4 rounded-lg text-center">{error}</div>}
+                            {result && <SummaryDisplay result={result} />}
+                        </div>
+                        <footer className="p-4 border-t border-gray-700 text-right">
+                            <button onClick={onClose} className="bg-indigo-600 text-white py-2 px-6 rounded-lg">完成</button>
+                        </footer>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- Main App ---
+        function App() {
+            const [activeTab, setActiveTab] = React.useState('record');
+            const [isRecording, setIsRecording] = React.useState(false);
+            const [audioSource, setAudioSource] = React.useState(null);
+            const [blobForOptions, setBlobForOptions] = React.useState(null);
+            const [blobToProcess, setBlobToProcess] = React.useState(null);
+            const [processingOptions, setProcessingOptions] = React.useState(null);
+            const [apiKey, setApiKey] = React.useState(getStoredApiKey());
+            const [showApiKeyInput, setShowApiKeyInput] = React.useState(!apiKey);
+
+            const handleProcessRequest = (blob) => setBlobForOptions(blob);
+            const handleConfirmProcessing = (blob, options) => {
+                setProcessingOptions(options);
+                setBlobToProcess(blob);
+                setBlobForOptions(null);
+            };
+
+            return (
+                <div className="min-h-screen pb-20">
+                    <main className="container mx-auto px-4 py-8 md:py-16">
+                        <header className="text-center mb-12">
+                            <h1 className="text-4xl md:text-5xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-purple-500">
+                                AI 會議助理 v2.1
+                            </h1>
+                            <p className="mt-4 text-lg text-gray-400">錄製或上傳會議音檔，由 Gemini AI 產生逐字稿與摘要。</p>
+                            <div className="mt-4">
+                                {showApiKeyInput ? (
+                                    <div className="flex max-w-sm mx-auto gap-2">
+                                        <input 
+                                            type="password" 
+                                            placeholder="請輸入 Gemini API Key" 
+                                            className="bg-gray-800 border border-gray-700 rounded-lg p-2 flex-grow text-sm"
+                                            value={apiKey}
+                                            onChange={e => setApiKey(e.target.value)}
+                                        />
+                                        <button 
+                                            onClick={() => { setStoredApiKey(apiKey); setShowApiKeyInput(false); }}
+                                            className="bg-indigo-600 px-4 py-2 rounded-lg text-sm"
+                                        >儲存</button>
+                                    </div>
+                                ) : (
+                                    <button onClick={() => setShowApiKeyInput(true)} className="text-xs text-gray-500 hover:text-indigo-400">修改 API Key</button>
+                                )}
+                            </div>
+                        </header>
+                        
+                        <div className="max-w-xl mx-auto">
+                            <div className="flex">
+                                <button onClick={() => setActiveTab('record')} className={`w-1/2 py-3 rounded-t-lg ${activeTab === 'record' ? 'bg-gray-800 text-white' : 'bg-gray-900 text-gray-500'}`}>錄製音檔</button>
+                                <button onClick={() => setActiveTab('upload')} className={`w-1/2 py-3 rounded-t-lg ${activeTab === 'upload' ? 'bg-gray-800 text-white' : 'bg-gray-900 text-gray-500'}`}>上傳檔案</button>
+                            </div>
+                            <div className="bg-gray-800 p-6 rounded-b-2xl shadow-2xl">
+                                {activeTab === 'record' ? (
+                                    <Recorder onProcessRequest={handleProcessRequest} onStatusChange={setIsRecording} />
+                                ) : (
+                                    <div className="space-y-6">
+                                        <FileUploader onFileSelect={setAudioSource} isProcessing={!!blobToProcess} />
+                                        {audioSource && (
+                                            <div className="text-center">
+                                                <button onClick={() => handleProcessRequest(audioSource)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-8 rounded-full shadow-lg transition-transform hover:scale-105">處理音檔</button>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </main>
+
+                    <ProcessingOptionsModal audioBlob={blobForOptions} onClose={() => setBlobForOptions(null)} onConfirm={handleConfirmProcessing} />
+                    <ProcessingModal audioBlob={blobToProcess} options={processingOptions} onClose={() => { setBlobToProcess(null); setProcessingOptions(null); }} />
+
+                    <footer className="fixed bottom-0 left-0 right-0 text-center py-4 text-gray-500 text-xs bg-gray-900/80 backdrop-blur-sm border-t border-gray-800">
+                        Powered by Google Gemini 2.0 Flash
+                    </footer>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
