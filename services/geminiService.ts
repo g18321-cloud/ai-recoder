@@ -4,13 +4,18 @@ import { SummaryResult, ProcessingOptions } from "../types";
 
 // As per guidelines, API key must be from process.env.API_KEY
 // Assume this is configured in the environment where the app is running.
-if (!process.env.API_KEY) {
-  // This is a developer-facing error. For users, a more graceful message is thrown in the function.
-  console.error("API_KEY environment variable not set.");
-}
+let aiInstance: GoogleGenAI | null = null;
 
-// FIX: Correctly instantiate GoogleGenAI with the API key from environment variables.
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY! });
+const getGoogleGenAI = (): GoogleGenAI => {
+  if (!aiInstance) {
+    const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new Error("AI服務目前無法使用，缺少必要的設定。");
+    }
+    aiInstance = new GoogleGenAI({ apiKey: apiKey });
+  }
+  return aiInstance;
+};
 
 
 /**
@@ -50,7 +55,7 @@ const fileToGenerativePart = async (file: Blob) => {
  * @returns A promise that resolves to a SummaryResult object.
  */
 export const generateSummaryFromAudio = async (audioSource: Blob, options: ProcessingOptions): Promise<SummaryResult> => {
-  if (!process.env.API_KEY) {
+  if (!process.env.API_KEY && !process.env.GEMINI_API_KEY) {
     throw new Error("AI服務目前無法使用，缺少必要的設定。");
   }
 
@@ -116,7 +121,7 @@ ${promptTasks.join('\n\n')}
   
   try {
     // FIX: Call the generateContent method with the model, multimodal contents, and JSON config.
-    const response = await ai.models.generateContent({
+    const response = await getGoogleGenAI().models.generateContent({
       model: model,
       contents: [{ parts: [audioPart, { text: prompt }] }],
       config: {
